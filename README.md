@@ -38,11 +38,11 @@ The PC must remain on. Do not expose the development server directly to the publ
 2. Sign in to Streamlit Community Cloud and create an app from that repository, with `app.py` as the main file.
 3. Wait for dependency installation and app deployment; open the generated HTTPS app URL in iPhone Safari.
 
-The app needs no API key or broker login. A public deployment is accessible to anyone with its URL unless you add hosting-level access controls.
+The app needs no API key or broker login. A public deployment is accessible to anyone with its URL unless you add hosting-level access controls. The interface uses a responsive dark research-workspace layout with separate Signals, Backtest, Trade log and Downloads tabs.
 
 ## 3. Real market data
 
-The app downloads daily adjusted OHLC data on each research run from Yahoo Finance and caches it for 15 minutes. Starter symbols:
+The app downloads daily adjusted OHLC data from Yahoo Finance in multi-symbol batches (up to seven tickers per request), rather than making one request per instrument. It reports individual symbols that are missing or fail parsing. Provider rate limits can still occur; wait before retrying if Yahoo Finance blocks a batch. Starter symbols:
 
 - Crypto: `BTC-USD`, `ETH-USD`, `SOL-USD`, `BNB-USD`, `XRP-USD`
 - Forex: `EURUSD=X`, `GBPUSD=X`, `USDJPY=X`, `AUDUSD=X`, `EURGBP=X`
