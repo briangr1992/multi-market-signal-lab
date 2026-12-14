@@ -1,176 +1,150 @@
 from __future__ import annotations
 import sys
-import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 import pandas as pd
 import streamlit as st
-import yfinance as yf
-from strategy import FEATURES, fit_and_evaluate, create_signal, simple_holdout_backtest
+from data_provider import download_market_data
+from strategy import fit_and_evaluate, create_signal, simple_holdout_backtest
 
-st.set_page_config(page_title="Multi-Market Signal Lab", page_icon="📈", layout="wide")
-st.title("📈 Multi-Market Signal Lab")
-st.caption("Machine-learning research • Long & short candidates • Real market data • Manual decisions only")
-st.warning(
-    "Research only — not financial advice. No strategy guarantees profits. Short selling can create "
-    "losses beyond the initial margin. This app does not place orders. Paper-test before considering capital."
-)
+st.set_page_config(page_title="Signal Lab | Multi-Market Research", page_icon="📊", layout="wide")
+st.markdown("""
+<style>
+.block-container{max-width:1440px;padding-top:1.4rem;padding-bottom:3rem}
+[data-testid="stAppViewContainer"]{background:radial-gradient(ellipse at 12% 0%,#172b3b 0%,#0b1018 42%,#090d13 100%)}
+[data-testid="stSidebar"]{background:#101722;border-right:1px solid #263545}
+.hero{padding:1.4rem 1.6rem;border:1px solid #294456;border-radius:20px;background:linear-gradient(120deg,rgba(25,55,72,.96),rgba(17,28,42,.94));margin-bottom:1rem}
+.eyebrow{color:#63e6be;font-size:.78rem;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
+.hero h1{font-size:2.15rem;margin:.25rem 0 .3rem;color:#f3f7fb}
+.hero p{color:#b8c9d6;margin:0}
+.pill{display:inline-block;padding:.25rem .65rem;border:1px solid #315365;border-radius:99px;color:#a9d9d1;font-size:.78rem;margin-right:.35rem}
+.section-head{font-size:1.25rem;font-weight:750;color:#e9f1f7;margin:.4rem 0 .8rem}
+div[data-testid="stMetric"]{background:#121d29;border:1px solid #263d4e;padding:1rem;border-radius:15px}
+div[data-testid="stMetricLabel"]{color:#9db4c4}
+.stButton>button[kind="primary"]{background:linear-gradient(90deg,#21b88a,#36d6aa);color:#061710;border:0;font-weight:800;min-height:3.1rem}
+.stButton>button[kind="primary"]:hover{background:#75edc7;color:#061710}
+div[data-testid="stAlert"]{border-radius:14px}
+[data-testid="stDataFrame"]{border:1px solid #263d4e;border-radius:12px;overflow:hidden}
+footer{visibility:hidden}
+</style>
+<div class="hero"><div class="eyebrow">Quant research workspace</div>
+<h1>Multi-Market Signal Lab</h1>
+<p>Long/short research across digital assets, FX and equities, with chronological model testing.</p>
+<div style="margin-top:.8rem"><span class="pill">DAILY OHLC</span><span class="pill">RANDOM FOREST</span><span class="pill">OUT-OF-SAMPLE</span><span class="pill">NO AUTO-TRADING</span></div></div>
+""", unsafe_allow_html=True)
+st.warning("Research only — not financial advice. Model scores are not calibrated probabilities. Backtests are simplified and do not guarantee future results. No broker connection or order execution.")
 
-WATCHLISTS = {
-    "Crypto": ["BTC-USD", "ETH-USD", "SOL-USD", "BNB-USD", "XRP-USD"],
-    "Forex": ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "EURGBP=X"],
-    "Stocks / ETFs": ["SPY", "QQQ", "IWM", "GLD", "AAPL", "MSFT", "NVDA"],
-}
-
-@st.cache_data(ttl=900, show_spinner=False)
-def download_prices(symbol: str, period: str) -> pd.DataFrame:
-    last_error = None
-    for attempt in range(3):
-        try:
-            data = yf.download(
-                symbol, period=period, interval="1d", auto_adjust=True,
-                progress=False, threads=False, timeout=35,
-            )
-            if data is None or data.empty:
-                raise ValueError("Yahoo Finance returned no rows (possibly rate-limited).")
-            if isinstance(data.columns, pd.MultiIndex):
-                data.columns = data.columns.get_level_values(0)
-            required = ["Open", "High", "Low", "Close"]
-            if not set(required).issubset(data.columns):
-                raise ValueError("Downloaded data is missing OHLC fields.")
-            keep = required + (["Volume"] if "Volume" in data.columns else [])
-            result = data[keep].dropna(subset=required)
-            if result.empty:
-                raise ValueError("Yahoo Finance returned no usable OHLC rows.")
-            return result
-        except Exception as exc:
-            last_error = exc
-            if attempt < 2:
-                time.sleep(8 * (attempt + 1))
-    raise RuntimeError(f"{symbol}: download failed after 3 attempts: {last_error}")
-
+WATCHLISTS={"Crypto":["BTC-USD","ETH-USD","SOL-USD","BNB-USD","XRP-USD"],"Forex":["EURUSD=X","GBPUSD=X","USDJPY=X","AUDUSD=X","EURGBP=X"],"Stocks / ETFs":["SPY","QQQ","IWM","GLD","AAPL","MSFT","NVDA"]}
 with st.sidebar:
-    st.header("Research settings")
-    capital = st.number_input("Starting capital (£ equivalent)", 50.0, 100000.0, 500.0, 50.0)
-    risk = st.select_slider(
-        "Risk budget per trade", options=[0.0025, 0.005, 0.0075, 0.01], value=0.005,
-        format_func=lambda v: f"{v*100:.2f}% (about £{capital*v:.2f})",
-    )
-    period = st.selectbox("Historical data", ["5y", "10y", "max"], index=1)
-    horizon = st.selectbox("Holding horizon", [3, 5, 10], index=1, format_func=lambda v: f"{v} trading days")
-    cost_bps = st.slider("Estimated cost per side (basis points)", 0, 50, 10,
-                         help="Include spread, commission and slippage. 10 bps = 0.10% per side.")
-    threshold = st.slider("Minimum model score", 0.40, 0.80, 0.55, 0.01)
-    st.caption("A 70/30 chronological split keeps later data out of model fitting during evaluation.")
+    st.markdown("## ⚙️ Research controls")
+    capital=st.number_input("Starting capital (£ equivalent)",50.0,100000.0,500.0,50.0)
+    risk=st.select_slider("Risk budget / trade",options=[.0025,.005,.0075,.01],value=.005,format_func=lambda v:f"{v*100:.2f}% · £{capital*v:.2f}")
+    period=st.selectbox("History window",["5y","10y","max"],index=1)
+    horizon=st.selectbox("Holding horizon",[3,5,10],index=1,format_func=lambda v:f"{v} trading days")
+    cost_bps=st.slider("Estimated cost per side (bps)",0,50,10)
+    threshold=st.slider("Minimum model score",.40,.80,.55,.01)
+    st.divider()
+    st.caption("70/30 chronological split · No random shuffle · Daily bars")
 
-st.subheader("Choose markets")
-groups = st.multiselect("Market groups", list(WATCHLISTS), default=list(WATCHLISTS))
-symbols = []
-for group in groups:
-    symbols.extend(WATCHLISTS[group])
-custom = st.text_input("Additional Yahoo Finance symbols", placeholder="e.g. LTC-USD, EURJPY=X, TSLA")
-if custom.strip():
-    symbols.extend(s.strip().upper() for s in custom.split(",") if s.strip())
-symbols = list(dict.fromkeys(symbols))
-st.caption(f"{len(symbols)} instruments selected. Data is daily and fetched from Yahoo Finance when you run the analysis.")
+st.markdown('<div class="section-head">01 · Select markets</div>',unsafe_allow_html=True)
+groups=st.multiselect("Market groups",list(WATCHLISTS),default=list(WATCHLISTS))
+symbols=[s for group in groups for s in WATCHLISTS[group]]
+custom=st.text_input("Add Yahoo Finance tickers",placeholder="e.g. LTC-USD, EURJPY=X, TSLA")
+if custom.strip(): symbols.extend(s.strip().upper() for s in custom.split(",") if s.strip())
+symbols=list(dict.fromkeys(symbols))
+col1,col2=st.columns([3,1])
+col1.caption(f"{len(symbols)} instruments selected · Yahoo Finance daily adjusted OHLC")
+col2.caption("Batched · 7 tickers/request")
+run=st.button("▶  RUN MARKET RESEARCH",type="primary",use_container_width=True,disabled=not symbols)
 
-if st.button("Download real data, backtest & generate signals", type="primary", use_container_width=True):
-    if not symbols:
-        st.error("Choose at least one market group or enter a ticker.")
+if run:
+    progress=st.progress(0,text="Downloading market data in batches…")
+    status=st.empty()
+    data_frames,download_errors=download_market_data(tuple(symbols),period,batch_size=7)
+    if not data_frames:
+        st.error("No market data was returned. Yahoo Finance may be rate-limiting this server. Wait a few minutes and retry; no signals have been generated.")
+        st.session_state["signals"]=pd.DataFrame()
+        st.session_state["metrics"]=pd.DataFrame()
+        st.session_state["trades"]=pd.DataFrame()
+        st.session_state["errors"]=pd.DataFrame([{"Symbol":k,"Stage":"Download","Error":v} for k,v in download_errors.items()])
     else:
-        signal_rows, metric_rows, trade_frames, errors = [], [], [], []
-        progress = st.progress(0.0)
-        status = st.empty()
-        for idx, symbol in enumerate(symbols):
-            status.write(f"Downloading and analysing {symbol} ({idx + 1}/{len(symbols)})…")
+        signal_rows,metric_rows,trade_frames=[],[],[]
+        errors=[{"Symbol":k,"Stage":"Download","Error":v[:350]} for k,v in download_errors.items()]
+        total=len(data_frames)
+        for idx,(symbol,raw) in enumerate(data_frames.items(),start=1):
+            status.info(f"Analysing {symbol} · {idx}/{total}")
             try:
-                # Space requests out to reduce Yahoo Finance rate limiting.
-                if idx > 0:
-                    time.sleep(3)
-                raw = download_prices(symbol, period)
-                features, model, holdout, ml = fit_and_evaluate(
-                    raw, horizon=horizon, cost_bps=2 * cost_bps
-                )
-                trades, backtest = simple_holdout_backtest(
-                    holdout, initial_capital=capital, risk_fraction=risk,
-                    min_probability=threshold, cost_bps=cost_bps, horizon=horizon,
-                )
-                latest = features.loc[features.FeaturesReady].iloc[-1]
-                signal = create_signal(latest, model, threshold)
-                signal.update({
-                    "Symbol": symbol, "AsOf": str(features.index[-1].date()),
-                    "LatestClose": float(latest.Close), "DataBars": int(len(raw)),
-                    "DataStart": str(raw.index.min().date()),
-                    "DataEnd": str(raw.index.max().date()),
-                })
+                features,model,holdout,ml=fit_and_evaluate(raw,horizon=horizon,cost_bps=2*cost_bps)
+                trades,bt=simple_holdout_backtest(holdout,initial_capital=capital,risk_fraction=risk,min_probability=threshold,cost_bps=cost_bps,horizon=horizon)
+                latest=features.loc[features.FeaturesReady].iloc[-1]
+                signal=create_signal(latest,model,threshold)
+                signal.update({"Symbol":symbol,"AsOf":str(features.index[-1].date()),"LatestClose":float(latest.Close),"DataBars":int(len(raw)),"DataStart":str(raw.index.min().date()),"DataEnd":str(raw.index.max().date())})
                 signal_rows.append(signal)
-                metric_rows.append({"Symbol": symbol, **ml, **backtest})
+                metric_rows.append({"Symbol":symbol,**ml,**bt})
                 if not trades.empty:
-                    trades.insert(0, "Symbol", symbol)
-                    trade_frames.append(trades)
+                    trades.insert(0,"Symbol",symbol);trade_frames.append(trades)
             except Exception as exc:
-                errors.append({"Symbol": symbol, "Error": str(exc)[:300]})
-            progress.progress((idx + 1) / len(symbols))
-        st.session_state["signals"] = pd.DataFrame(signal_rows)
-        st.session_state["metrics"] = pd.DataFrame(metric_rows)
-        st.session_state["trades"] = pd.concat(trade_frames, ignore_index=True) if trade_frames else pd.DataFrame()
-        st.session_state["errors"] = pd.DataFrame(errors)
-        st.session_state["data_run_at"] = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC")
-        st.session_state["config"] = {
-            "capital": capital, "risk": risk, "horizon": horizon,
-            "cost_bps": cost_bps, "threshold": threshold,
-        }
-        status.success("Research run complete. Review the holdout results and skipped symbols below.")
+                errors.append({"Symbol":symbol,"Stage":"Model","Error":str(exc)[:350]})
+            progress.progress(idx/total,text=f"Modelled {idx}/{total} downloaded instruments")
+        st.session_state["signals"]=pd.DataFrame(signal_rows)
+        st.session_state["metrics"]=pd.DataFrame(metric_rows)
+        st.session_state["trades"]=pd.concat(trade_frames,ignore_index=True) if trade_frames else pd.DataFrame()
+        st.session_state["errors"]=pd.DataFrame(errors)
+        st.session_state["run_at"]=pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC")
+        st.session_state["downloaded_count"]=len(data_frames)
+        status.success(f"Finished · {len(signal_rows)} instruments analysed · {len(errors)} errors")
+    progress.empty()
 
 if "signals" in st.session_state:
-    st.caption(f"Last run: {st.session_state['data_run_at']} • Prices may be delayed; verify with your broker.")
-    signals = st.session_state["signals"]
-    st.subheader("Latest candidate signals")
+    signals=st.session_state["signals"];metrics=st.session_state["metrics"]
+    st.markdown('<div class="section-head">02 · Research results</div>',unsafe_allow_html=True)
+    st.caption(f"Completed: {st.session_state.get('run_at','current run')} · {st.session_state.get('downloaded_count',0)} tickers downloaded")
     if not signals.empty:
-        columns = [c for c in ["Symbol", "AsOf", "Signal", "LatestClose", "P_long", "P_short", "P_neutral", "Stop", "Target_2R", "RSI14"] if c in signals]
-        st.dataframe(signals[columns], use_container_width=True, hide_index=True)
-        st.download_button("Download signals CSV", signals.to_csv(index=False), "latest_signals.csv", "text/csv", use_container_width=True)
-    metrics = st.session_state["metrics"]
-    st.subheader("Out-of-sample performance")
-    if not metrics.empty:
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Symbols evaluated", len(metrics))
-        c2.metric("Holdout trades", int(metrics.Trades.sum()))
-        c3.metric("Mean per-symbol return", f"{metrics.TotalReturnPct.mean():.2f}%")
-        c4.metric("Mean balanced accuracy", f"{metrics.balanced_accuracy.mean()*100:.1f}%")
-        view = ["Symbol", "train_start", "train_end", "test_start", "test_end", "Trades", "WinRatePct", "ProfitFactor", "TotalReturnPct", "MaxDrawdownPct", "balanced_accuracy"]
-        st.dataframe(metrics[view], use_container_width=True, hide_index=True)
-        st.download_button("Download holdout metrics CSV", metrics.to_csv(index=False), "holdout_metrics.csv", "text/csv", use_container_width=True)
-        st.info("Each ticker is simulated as a separate account using the same starting capital. These returns are not a combined £500 multi-asset portfolio.")
-    trades = st.session_state["trades"]
-    if not trades.empty:
-        st.subheader("Historical holdout trade log")
-        st.dataframe(trades, use_container_width=True, hide_index=True)
-        st.download_button("Download trade log CSV", trades.to_csv(index=False), "holdout_trades.csv", "text/csv", use_container_width=True)
-    errors = st.session_state["errors"]
+        a,b,c,d=st.columns(4)
+        a.metric("Analysed",len(signals))
+        b.metric("Long candidates",int((signals.Signal=="LONG_CANDIDATE").sum()))
+        c.metric("Short candidates",int((signals.Signal=="SHORT_CANDIDATE").sum()))
+        d.metric("No trade / other",int((~signals.Signal.isin(["LONG_CANDIDATE","SHORT_CANDIDATE"])).sum()))
+        tabs=st.tabs(["Signals","Backtest","Trade log","Downloads"])
+        with tabs[0]:
+            cols=["Symbol","AsOf","Signal","LatestClose","P_long","P_short","P_neutral","Stop","Target_2R","RSI14"]
+            st.dataframe(signals[[c for c in cols if c in signals]],use_container_width=True,hide_index=True)
+        with tabs[1]:
+            if not metrics.empty:
+                x1,x2,x3=st.columns(3)
+                x1.metric("Holdout trades",int(metrics.Trades.sum()))
+                x2.metric("Mean per-symbol return",f"{metrics.TotalReturnPct.mean():.2f}%")
+                x3.metric("Mean balanced accuracy",f"{metrics.balanced_accuracy.mean()*100:.1f}%")
+                view=["Symbol","train_start","train_end","test_start","test_end","Trades","WinRatePct","ProfitFactor","TotalReturnPct","MaxDrawdownPct","balanced_accuracy"]
+                st.dataframe(metrics[view],use_container_width=True,hide_index=True)
+                st.info("Each ticker is simulated as a separate account. These are not combined portfolio returns.")
+        with tabs[2]:
+            trades=st.session_state["trades"]
+            if trades.empty: st.info("No qualifying trades in the holdout period.")
+            else: st.dataframe(trades,use_container_width=True,hide_index=True)
+        with tabs[3]:
+            st.download_button("Download signals CSV",signals.to_csv(index=False),"latest_signals.csv","text/csv")
+            if not metrics.empty: st.download_button("Download backtest CSV",metrics.to_csv(index=False),"holdout_metrics.csv","text/csv")
+            trades=st.session_state["trades"]
+            if not trades.empty: st.download_button("Download trade log CSV",trades.to_csv(index=False),"holdout_trades.csv","text/csv")
+    else:
+        st.error("No instruments completed modelling. Review the errors below; no signals are available.")
+    errors=st.session_state["errors"]
     if not errors.empty:
-        st.subheader("Symbols not evaluated")
-        st.warning(f"{len(errors)} of {len(signals) + len(errors)} symbols could not be analysed. The data provider may be rate-limiting requests; wait and retry a smaller selection.")
-        st.dataframe(errors, use_container_width=True, hide_index=True)
-    if signals.empty and not errors.empty:
-        st.error("No signals were generated. This run did not complete successfully; check the errors above and try one market group first.")
-    elif signals.empty and metrics.empty:
-        st.info("No completed analysis is stored in this browser session yet. Select one market group and run the analysis.")
+        with st.expander(f"⚠️ Instruments with errors ({len(errors)})",expanded=True):
+            st.dataframe(errors,use_container_width=True,hide_index=True)
 
-with st.expander("Model, backtest and limitations"):
+with st.expander("Model, execution assumptions & limitations"):
     st.markdown("""
-    **Model:** Random Forest classifier with lagged returns, EMA gaps, RSI, ATR, candle range, volume z-score and prior breakout/breakdown features. It scores LONG, SHORT and NEUTRAL outcomes. Scores are not calibrated probabilities.
+    **Model:** Random Forest using lagged returns, EMA gaps, RSI, ATR, candle range, volume z-score and prior breakout/breakdown features. Scores are not calibrated probabilities.
 
-    **Labels and timing:** The target is the return from the next session's open to the open after the selected holding horizon. This avoids assuming a fill at the same close used to calculate the signal. The model is fitted on the first 70% of labelled history and evaluated on the later 30%, in chronological order.
+    **Timing:** Labels use next-session open to the open after the holding horizon. A chronological 70/30 split evaluates later observations without random shuffling.
 
-    **Backtest:** Non-overlapping positions, next-open entry, horizon-open exit, estimated round-trip transaction costs, 2-ATR risk sizing and a 95% notional cap. It is still a simplified simulation: no intraday stop/target execution, variable spread, market impact, short borrow fees/availability, funding, taxes, dividends, currency conversion, portfolio correlations or broker minimums.
+    **Simulation:** Non-overlapping positions, next-open entry, horizon-open exit, estimated costs, 2-ATR risk sizing and a 95% notional cap. It omits intraday stop fills, variable spreads, market impact, borrow availability/fees, funding, taxes, dividends, FX conversion, correlations and broker minimums.
 
-    **Real data:** Yahoo Finance daily OHLC data is downloaded at runtime and cached for 15 minutes. It can be delayed, adjusted, incomplete or unavailable. Confirm every instrument and quote with the intended broker. Forex/crypto/stock trading hours and costs differ materially.
+    **Data:** Yahoo Finance daily adjusted OHLC is downloaded in multi-symbol batches. Data may be delayed, incomplete, adjusted or unavailable. Confirm prices and costs with your broker.
 
-    **Capital:** £500 is a research assumption. A 0.5% risk budget is £2.50 before slippage/gaps. The per-symbol tests each start with £500 independently; do not add their returns together. Short positions can lose more than the initial margin. No daily return target is promised.
-
-    **Validation:** A single holdout split can still be noisy and is not proof of a durable edge. Run paper trading prospectively, include realistic broker-specific costs, and avoid tuning settings against the holdout results.
+    **Risk:** Each ticker is simulated as a separate account. A 0.5% risk setting on £500 is £2.50 before gaps and slippage. Short selling can lose more than initial margin. Backtests do not establish a durable edge; paper-trade prospectively.
     """)
-
-st.caption("No broker connection, account credentials, private keys or automatic order execution. Research and signal generation only.")
+st.caption("Multi-Market Signal Lab · Research only · No broker credentials, private keys or automatic orders")
