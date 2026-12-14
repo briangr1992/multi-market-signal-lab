@@ -1,5 +1,6 @@
 from __future__ import annotations
 import sys
+import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
@@ -24,19 +25,30 @@ WATCHLISTS = {
 
 @st.cache_data(ttl=900, show_spinner=False)
 def download_prices(symbol: str, period: str) -> pd.DataFrame:
-    data = yf.download(
-        symbol, period=period, interval="1d", auto_adjust=True,
-        progress=False, threads=False, timeout=25,
-    )
-    if data is None or data.empty:
-        raise ValueError("Yahoo Finance returned no data for this symbol/period.")
-    if isinstance(data.columns, pd.MultiIndex):
-        data.columns = data.columns.get_level_values(0)
-    required = ["Open", "High", "Low", "Close"]
-    if not set(required).issubset(data.columns):
-        raise ValueError("Downloaded data is missing OHLC fields.")
-    keep = required + (["Volume"] if "Volume" in data.columns else [])
-    return data[keep].dropna(subset=required)
+    last_error = None
+    for attempt in range(3):
+        try:
+            data = yf.download(
+                symbol, period=period, interval="1d", auto_adjust=True,
+                progress=False, threads=False, timeout=35,
+            )
+            if data is None or data.empty:
+                raise ValueError("Yahoo Finance returned no rows (possibly rate-limited).")
+            if isinstance(data.columns, pd.MultiIndex):
+                data.columns = data.columns.get_level_values(0)
+            required = ["Open", "High", "Low", "Close"]
+            if not set(required).issubset(data.columns):
+                raise ValueError("Downloaded data is missing OHLC fields.")
+            keep = required + (["Volume"] if "Volume" in data.columns else [])
+            result = data[keep].dropna(subset=required)
+            if result.empty:
+                raise ValueError("Yahoo Finance returned no usable OHLC rows.")
+            return result
+        except Exception as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(8 * (attempt + 1))
+    raise RuntimeError(f"{symbol}: download failed after 3 attempts: {last_error}")
 
 with st.sidebar:
     st.header("Research settings")
@@ -73,6 +85,9 @@ if st.button("Download real data, backtest & generate signals", type="primary", 
         for idx, symbol in enumerate(symbols):
             status.write(f"Downloading and analysing {symbol} ({idx + 1}/{len(symbols)})…")
             try:
+                # Space requests out to reduce Yahoo Finance rate limiting.
+                if idx > 0:
+                    time.sleep(3)
                 raw = download_prices(symbol, period)
                 features, model, holdout, ml = fit_and_evaluate(
                     raw, horizon=horizon, cost_bps=2 * cost_bps
@@ -136,7 +151,12 @@ if "signals" in st.session_state:
     errors = st.session_state["errors"]
     if not errors.empty:
         st.subheader("Symbols not evaluated")
+        st.warning(f"{len(errors)} of {len(signals) + len(errors)} symbols could not be analysed. The data provider may be rate-limiting requests; wait and retry a smaller selection.")
         st.dataframe(errors, use_container_width=True, hide_index=True)
+    if signals.empty and not errors.empty:
+        st.error("No signals were generated. This run did not complete successfully; check the errors above and try one market group first.")
+    elif signals.empty and metrics.empty:
+        st.info("No completed analysis is stored in this browser session yet. Select one market group and run the analysis.")
 
 with st.expander("Model, backtest and limitations"):
     st.markdown("""
