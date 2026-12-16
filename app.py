@@ -8,6 +8,12 @@ import streamlit as st
 from data_provider import download_market_data
 from strategy import fit_and_evaluate, create_signal, simple_holdout_backtest
 
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def cached_market_data(symbols: tuple[str, ...], period: str):
+    """Reuse downloaded OHLC data for six hours while experimenting with settings."""
+    return download_market_data(symbols, period, batch_size=7)
+
 st.set_page_config(page_title="Signal Lab | Multi-Market Research", page_icon="📊", layout="wide")
 st.markdown("""
 <style>
@@ -40,7 +46,8 @@ with st.sidebar:
     st.markdown("## ⚙️ Research controls")
     capital=st.number_input("Starting capital (£ equivalent)",50.0,100000.0,500.0,50.0)
     risk=st.select_slider("Risk budget / trade",options=[.0025,.005,.0075,.01],value=.005,format_func=lambda v:f"{v*100:.2f}% · £{capital*v:.2f}")
-    period=st.selectbox("History window",["5y","10y","max"],index=1)
+    period=st.selectbox("History window",["1y","2y","5y","10y","max"],index=2)
+    quick_test=st.checkbox("Quick test · analyse first selected ticker only",value=True,help="Great for tuning a strategy. Cached price data is reused for six hours.")
     horizon=st.selectbox("Holding horizon",[3,5,10],index=1,format_func=lambda v:f"{v} trading days")
     cost_bps=st.slider("Estimated cost per side (bps)",0,50,10)
     threshold=st.slider("Minimum model score",.40,.80,.55,.01)
@@ -53,15 +60,17 @@ symbols=[s for group in groups for s in WATCHLISTS[group]]
 custom=st.text_input("Add Yahoo Finance tickers",placeholder="e.g. LTC-USD, EURJPY=X, TSLA")
 if custom.strip(): symbols.extend(s.strip().upper() for s in custom.split(",") if s.strip())
 symbols=list(dict.fromkeys(symbols))
+if quick_test and symbols:
+    symbols=symbols[:1]
 col1,col2=st.columns([3,1])
-col1.caption(f"{len(symbols)} instruments selected · Yahoo Finance daily adjusted OHLC")
-col2.caption("Batched · 7 tickers/request")
+col1.caption(f"{len(symbols)} instruments selected · Yahoo Finance daily adjusted OHLC · cached for 6 hours")
+col2.caption("Quick test" if quick_test else "Full market scan")
 run=st.button("▶  RUN MARKET RESEARCH",type="primary",use_container_width=True,disabled=not symbols)
 
 if run:
     progress=st.progress(0,text="Downloading market data in batches…")
     status=st.empty()
-    data_frames,download_errors=download_market_data(tuple(symbols),period,batch_size=7)
+    data_frames,download_errors=cached_market_data(tuple(symbols),period)
     if not data_frames:
         st.error("No market data was returned. Yahoo Finance may be rate-limiting this server. Wait a few minutes and retry; no signals have been generated.")
         st.session_state["signals"]=pd.DataFrame()
