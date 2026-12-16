@@ -15,6 +15,7 @@ class BinanceTickerFeed:
         self.symbols = tuple(dict.fromkeys(s.upper() for s in symbols))
         self._lock = threading.Lock()
         self._prices: dict[str, dict[str, Any]] = {}
+        self._candles: dict[str, dict[str, Any]] = {}
         self._thread: threading.Thread | None = None
         self._connected = False
         self._last_message = 0.0
@@ -26,7 +27,7 @@ class BinanceTickerFeed:
         self._thread.start()
 
     def _run(self) -> None:
-        streams = "/".join(f"{s.lower()}usdt@ticker" for s in self.symbols)
+        streams = "/".join(stream for s in self.symbols for stream in (f"{s.lower()}usdt@ticker", f"{s.lower()}usdt@kline_1m"))
         url = f"wss://data-stream.binance.vision/stream?streams={streams}"
         while True:
             try:
@@ -54,18 +55,29 @@ class BinanceTickerFeed:
             if not symbol.endswith("USDT"):
                 return
             key = symbol[:-4] + "-USD"
-            item = {
-                "Symbol": key,
-                "Price": float(payload["c"]),
-                "24h Change %": float(payload["P"]),
-                "24h High": float(payload["h"]),
-                "24h Low": float(payload["l"]),
-                "24h Quote Volume": float(payload["q"]),
-                "Updated": time.time(),
-            }
-            with self._lock:
-                self._prices[key] = item
-                self._last_message = time.time()
+            now = time.time()
+            if "P" in payload:
+                item = {
+                    "Symbol": key, "Price": float(payload["c"]),
+                    "24h Change %": float(payload["P"]),
+                    "24h High": float(payload["h"]), "24h Low": float(payload["l"]),
+                    "24h Quote Volume": float(payload["q"]), "Updated": now,
+                }
+                with self._lock:
+                    self._prices[key] = item
+                    self._last_message = now
+            elif "k" in payload:
+                k = payload["k"]
+                candle = {
+                    "Symbol": key,
+                    "Open time": time.strftime("%H:%M:%S", time.gmtime(k["t"] / 1000)),
+                    "Open": float(k["o"]), "High": float(k["h"]),
+                    "Low": float(k["l"]), "Close": float(k["c"]),
+                    "Volume": float(k["v"]), "Closed": bool(k["x"]), "Updated": now,
+                }
+                with self._lock:
+                    self._candles[key] = candle
+                    self._last_message = now
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):
             return
 
@@ -77,9 +89,10 @@ class BinanceTickerFeed:
         with self._lock:
             self._connected = False
 
-    def snapshot(self) -> tuple[list[dict[str, Any]], bool, float]:
+    def snapshot(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, float]:
         with self._lock:
             rows = [dict(self._prices[s]) for s in self.symbols if s in self._prices]
+            candles = [dict(self._candles[s]) for s in self.symbols if s in self._candles]
             connected = self._connected
             last_message = self._last_message
-        return rows, connected, last_message
+        return rows, candles, connected, last_message
