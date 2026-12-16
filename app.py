@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 from data_provider import download_market_data
 from strategy import fit_and_evaluate, create_signal, simple_holdout_backtest
-from trend_following import backtest_12m_momentum
+from market_strategy import backtest_market_aware
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
@@ -67,7 +67,7 @@ col1,col2=st.columns([3,1])
 col1.caption(f"{len(symbols)} instruments selected · Yahoo Finance daily adjusted OHLC · cached for 6 hours")
 col2.caption("Quick test" if quick_test else "Full market scan")
 run=st.button("▶  RUN MARKET RESEARCH",type="primary",use_container_width=True,disabled=not symbols)
-trend_run=st.button("📈  TEST 12-MONTH TREND STRATEGY",use_container_width=True,disabled=not symbols)
+trend_run=st.button("📈  TEST MARKET-AWARE STRATEGY",use_container_width=True,disabled=not symbols)
 
 if run:
     progress=st.progress(0,text="Downloading market data in batches…")
@@ -110,12 +110,18 @@ if run:
 
 if trend_run:
     with st.spinner("Running the historical trend-following test…"):
-        trend_frames,trend_errors=cached_market_data(tuple(symbols),period)
+        trend_symbols=list(dict.fromkeys(symbols + (["BTC-USD"] if any(s in WATCHLISTS["Crypto"] for s in symbols) else [])))
+        trend_frames,trend_errors=cached_market_data(tuple(trend_symbols),period)
         summaries=[]
         curves={}
+        crypto_symbols=set(WATCHLISTS["Crypto"])
+        btc_benchmark=trend_frames.get("BTC-USD")
         for ticker,frame in trend_frames.items():
+            if ticker == "BTC-USD" and len(trend_frames) > 1 and ticker not in symbols:
+                continue
             try:
-                curve,summary=backtest_12m_momentum(frame,initial_capital=capital,cost_bps_per_side=cost_bps)
+                market_type="crypto" if ticker in crypto_symbols else "other"
+                curve,summary=backtest_market_aware(frame,benchmark=btc_benchmark,market=market_type,initial_capital=capital,cost_bps_per_side=cost_bps)
                 summary["Symbol"]=ticker
                 summaries.append(summary)
                 curves[ticker]=curve[["Equity","BuyHoldEquity"]]
@@ -129,7 +135,7 @@ if "trend_summaries" in st.session_state:
     st.markdown('<div class="section-head">03 · Evidence-based strategy test</div>',unsafe_allow_html=True)
     trend_table=st.session_state["trend_summaries"]
     if not trend_table.empty:
-        st.caption("12-month time-series momentum · long when prior 12-month return is positive; otherwise cash. Signals are lagged to avoid look-ahead.")
+        st.caption("Market-aware rules: crypto uses BTC UP-UP regime plus coin momentum and trend; other instruments use 12-month momentum plus a 200-day trend filter. Long/cash, lagged signals and transaction costs included.")
         show=["Symbol","Strategy_CAGR","BuyHold_CAGR","Strategy_TotalReturnPct","BuyHold_TotalReturnPct","Strategy_Sharpe","Strategy_MaxDrawdownPct","BuyHold_MaxDrawdownPct","ExposurePct","Entries","Exits","Bars"]
         st.dataframe(trend_table[[c for c in show if c in trend_table]],use_container_width=True,hide_index=True)
         selected=st.selectbox("Equity curve",list(st.session_state["trend_curves"]),key="trend_curve_symbol")
