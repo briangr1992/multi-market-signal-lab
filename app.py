@@ -8,6 +8,7 @@ import streamlit as st
 from data_provider import download_market_data
 from strategy import fit_and_evaluate, create_signal, simple_holdout_backtest
 from market_strategy import backtest_market_aware
+from live_feed import BinanceTickerFeed
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
@@ -42,13 +43,48 @@ footer{visibility:hidden}
 """, unsafe_allow_html=True)
 st.warning("Research only — not financial advice. Model scores are not calibrated probabilities. Backtests are simplified and do not guarantee future results. No broker connection or order execution.")
 
+# Live crypto quotes are streamed independently from the slower historical backtest.
+LIVE_SYMBOLS = ("BTC", "ETH", "SOL", "BNB", "XRP")
+
+@st.cache_resource
+def shared_binance_feed():
+    feed = BinanceTickerFeed(LIVE_SYMBOLS)
+    feed.start()
+    return feed
+
+st.markdown("### 🔴 Live crypto market")
+st.caption("Public Binance spot ticker stream · updates independently of historical downloads · USDT pairs shown as USD reference quotes")
+
+@st.fragment(run_every="3s")
+def render_live_crypto():
+    feed = shared_binance_feed()
+    rows, connected, last_message = feed.snapshot()
+    status_col, time_col = st.columns([1, 3])
+    status_col.markdown("🟢 **STREAM CONNECTED**" if connected else "🟠 **CONNECTING / RECONNECTING**")
+    if last_message:
+        import datetime
+        time_col.caption("Last market update: " + datetime.datetime.fromtimestamp(last_message, datetime.timezone.utc).strftime("%H:%M:%S UTC"))
+    if rows:
+        live_df = pd.DataFrame(rows)
+        live_df["24h Change %"] = live_df["24h Change %"].map(lambda v: f"{v:+.2f}%")
+        live_df["Price"] = live_df["Price"].map(lambda v: f"${v:,.6f}" if v < 1 else f"${v:,.2f}")
+        live_df["24h High"] = live_df["24h High"].map(lambda v: f"${v:,.6f}" if v < 1 else f"${v:,.2f}")
+        live_df["24h Low"] = live_df["24h Low"].map(lambda v: f"${v:,.6f}" if v < 1 else f"${v:,.2f}")
+        live_df["24h Quote Volume"] = live_df["24h Quote Volume"].map(lambda v: f"${v:,.0f}")
+        st.dataframe(live_df.drop(columns=["Updated"]), use_container_width=True, hide_index=True)
+    else:
+        st.info("Waiting for the first Binance market message. Historical research remains available if the live stream is temporarily unavailable.")
+
+render_live_crypto()
+
+
 WATCHLISTS={"Crypto":["BTC-USD","ETH-USD","SOL-USD","BNB-USD","XRP-USD"],"Forex":["EURUSD=X","GBPUSD=X","USDJPY=X","AUDUSD=X","EURGBP=X"],"Stocks / ETFs":["SPY","QQQ","IWM","GLD","AAPL","MSFT","NVDA"]}
 with st.sidebar:
     st.markdown("## ⚙️ Research controls")
     capital=st.number_input("Starting capital (£ equivalent)",50.0,100000.0,500.0,50.0)
     risk=st.select_slider("Risk budget / trade",options=[.0025,.005,.0075,.01],value=.005,format_func=lambda v:f"{v*100:.2f}% · £{capital*v:.2f}")
     period=st.selectbox("History window",["1y","2y","5y","10y","max"],index=2)
-    quick_test=st.checkbox("Quick test · analyse first selected ticker only",value=True,help="Great for tuning a strategy. Cached price data is reused for six hours.")
+    quick_test=st.checkbox("Quick test · analyse first selected ticker only",value=False,help="Great for tuning a strategy. Cached price data is reused for six hours.")
     horizon=st.selectbox("Holding horizon",[3,5,10],index=1,format_func=lambda v:f"{v} trading days")
     cost_bps=st.slider("Estimated cost per side (bps)",0,50,10)
     threshold=st.slider("Minimum model score",.40,.80,.55,.01)
@@ -56,7 +92,7 @@ with st.sidebar:
     st.caption("70/30 chronological split · No random shuffle · Daily bars")
 
 st.markdown('<div class="section-head">01 · Select markets</div>',unsafe_allow_html=True)
-groups=st.multiselect("Market groups",list(WATCHLISTS),default=list(WATCHLISTS))
+groups=st.multiselect("Market groups",list(WATCHLISTS),default=["Crypto"])
 symbols=[s for group in groups for s in WATCHLISTS[group]]
 custom=st.text_input("Add Yahoo Finance tickers",placeholder="e.g. LTC-USD, EURJPY=X, TSLA")
 if custom.strip(): symbols.extend(s.strip().upper() for s in custom.split(",") if s.strip())
