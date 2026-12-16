@@ -1,9 +1,57 @@
-"""Batched Yahoo Finance daily OHLC downloader with defensive parsing."""
+"""Fast market-data adapters: Binance public candles for crypto, Yahoo fallback."""
 from __future__ import annotations
 from collections.abc import Iterable
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+import json
 import pandas as pd
 
 OHLC = ["Open", "High", "Low", "Close"]
+PERIOD_DAYS = {"1y": 365, "2y": 730, "5y": 1825, "10y": 3650, "max": 3650}
+BINANCE_BASE = "https://data-api.binance.vision/api/v3/klines"
+
+
+def _binance_symbol(symbol: str) -> str | None:
+    """Map the app's common Yahoo-style crypto tickers to Binance USDT spot pairs."""
+    if not symbol.endswith("-USD"):
+        return None
+    base = symbol[:-4]
+    aliases = {"BTC": "BTC", "ETH": "ETH", "SOL": "SOL", "BNB": "BNB", "XRP": "XRP"}
+    return aliases.get(base, base) + "USDT"
+
+
+def download_binance_daily(symbol: str, period: str = "5y") -> pd.DataFrame:
+    """Fetch daily candles directly from Binance; paginate in 1000-candle chunks."""
+    pair = _binance_symbol(symbol)
+    if not pair:
+        raise ValueError("Not a supported Binance USD crypto ticker.")
+    days = PERIOD_DAYS.get(period, 1825)
+    start_ms = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp() * 1000)
+    rows = []
+    while True:
+        query = urlencode({"symbol": pair, "interval": "1d", "startTime": start_ms, "limit": 1000})
+        request = Request(f"{BINANCE_BASE}?{query}", headers={"User-Agent": "MultiMarketSignalLab/1.0"})
+        with urlopen(request, timeout=12) as response:
+            chunk = json.loads(response.read().decode("utf-8"))
+        if not chunk:
+            break
+        rows.extend(chunk)
+        next_start = int(chunk[-1][0]) + 86400000
+        if len(chunk) < 1000 or next_start <= start_ms:
+            break
+        start_ms = next_start
+    if not rows:
+        raise ValueError(f"Binance returned no daily candles for {pair}.")
+    frame = pd.DataFrame(rows, columns=[
+        "OpenTime", "Open", "High", "Low", "Close", "Volume", "CloseTime",
+        "QuoteVolume", "Trades", "TakerBuyBase", "TakerBuyQuote", "Ignore"
+    ])
+    frame.index = pd.to_datetime(frame.pop("OpenTime"), unit="ms", utc=True).tz_convert(None)
+    for column in ["Open", "High", "Low", "Close", "Volume"]:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    return frame[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=OHLC).sort_index()
+
 
 def split_batch_download(data: pd.DataFrame, symbols: Iterable[str]) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
     """Split yfinance's flat or either-order MultiIndex result into per-symbol frames."""
@@ -41,24 +89,33 @@ def split_batch_download(data: pd.DataFrame, symbols: Iterable[str]) -> tuple[di
             errors[symbol] = str(exc)
     return found, errors
 
-def download_market_data(symbols: Iterable[str], period: str = "10y", batch_size: int = 7):
-    """Download symbols in small multi-ticker batches, not one request per instrument."""
+
+def download_market_data(symbols: Iterable[str], period: str = "10y", batch_size: int = 20):
+    """Use Binance's no-key public API for crypto; use parallel-capable Yahoo batches otherwise."""
     symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
     if not symbols:
         return {}, {}
-    if batch_size < 1:
-        raise ValueError("batch_size must be positive")
-    import yfinance as yf
     frames, errors = {}, {}
-    for start in range(0, len(symbols), batch_size):
-        batch = symbols[start:start + batch_size]
-        try:
-            raw = yf.download(tickers=batch, period=period, interval="1d", auto_adjust=True,
-                group_by="ticker", threads=False, progress=False, timeout=45, multi_level_index=True)
-            batch_frames, batch_errors = split_batch_download(raw, batch)
-            frames.update(batch_frames)
-            errors.update(batch_errors)
-        except Exception as exc:
-            for symbol in batch:
-                errors[symbol] = f"Batch download failed: {exc}"
+    yahoo_symbols = []
+    for symbol in symbols:
+        if _binance_symbol(symbol):
+            try:
+                frames[symbol] = download_binance_daily(symbol, period)
+            except Exception as exc:
+                errors[symbol] = f"Binance public data failed: {exc}"
+        else:
+            yahoo_symbols.append(symbol)
+    if yahoo_symbols:
+        import yfinance as yf
+        for start in range(0, len(yahoo_symbols), max(1, batch_size)):
+            batch = yahoo_symbols[start:start + max(1, batch_size)]
+            try:
+                raw = yf.download(tickers=batch, period=period, interval="1d", auto_adjust=True,
+                    group_by="ticker", threads=True, progress=False, timeout=20, multi_level_index=True)
+                batch_frames, batch_errors = split_batch_download(raw, batch)
+                frames.update(batch_frames)
+                errors.update(batch_errors)
+            except Exception as exc:
+                for symbol in batch:
+                    errors[symbol] = f"Yahoo batch failed: {exc}"
     return frames, errors
