@@ -1,6 +1,6 @@
 # Multi-Market Signal Lab — Final Research Build
 
-A mobile-friendly Streamlit dashboard for researching long/short candidate signals across crypto, FX and stocks/ETFs. It downloads **real daily historical OHLC prices at runtime** from Yahoo Finance, trains a Random Forest classifier, evaluates it chronologically and exports CSV results. It does not connect to a broker or place orders.
+A mobile-friendly Streamlit dashboard for researching long/short candidate signals across crypto, FX and stocks/ETFs. It downloads **real daily historical OHLC prices** from Binance for supported crypto pairs and Yahoo Finance for other instruments, shows a live Binance crypto ticker stream, trains a Random Forest classifier, evaluates it chronologically and exports CSV results. It does not connect to a broker or place orders.
 
 > Research software, not financial advice. No return is guaranteed. Model scores are not calibrated probabilities. Short selling can create losses beyond the initial margin. Use paper trading first.
 
@@ -38,11 +38,11 @@ The PC must remain on. Do not expose the development server directly to the publ
 2. Sign in to Streamlit Community Cloud and create an app from that repository, with `app.py` as the main file.
 3. Wait for dependency installation and app deployment; open the generated HTTPS app URL in iPhone Safari.
 
-The app needs no API key or broker login. A public deployment is accessible to anyone with its URL unless you add hosting-level access controls. The interface uses a responsive dark research-workspace layout with separate Signals, Backtest, Trade log and Downloads tabs.
+The crypto market-data feed needs no API key or broker login. A public deployment is accessible to anyone with its URL unless you add hosting-level access controls. The interface uses a responsive dark research-workspace layout with separate Signals, Backtest, Trade log and Downloads tabs.
 
 ## 3. Real market data
 
-The app downloads daily adjusted OHLC data from Yahoo Finance in multi-symbol batches (up to seven tickers per request), rather than making one request per instrument. It reports individual symbols that are missing or fail parsing. Provider rate limits can still occur; wait before retrying if Yahoo Finance blocks a batch. Starter symbols:
+Crypto history for USD-quoted pairs (for example BTC-USD and ETH-USD) is fetched directly from Binance public market-data REST endpoints, with up to 1,000 candles per request and independent symbols fetched concurrently. A shared Binance public WebSocket connection streams live ticker updates for BTC, ETH, SOL, BNB and XRP; the dashboard redraws the live table every three seconds without rerunning the research model. These public endpoints do not require an API key. The WebSocket reconnects after interruptions. Other instruments continue to use Yahoo Finance batched daily data. Historical downloads are cached by Streamlit for six hours during the running app process; the cache is not a permanent database and may be lost on a service restart. Crypto prices are Binance spot USDT quotes displayed as USD-reference prices, not a promise of exact USD conversion. Data availability and regional access can vary. Starter symbols:
 
 - Crypto: `BTC-USD`, `ETH-USD`, `SOL-USD`, `BNB-USD`, `XRP-USD`
 - Forex: `EURUSD=X`, `GBPUSD=X`, `USDJPY=X`, `AUDUSD=X`, `EURGBP=X`
