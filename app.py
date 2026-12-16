@@ -9,12 +9,26 @@ from data_provider import download_market_data
 from strategy import fit_and_evaluate, create_signal, simple_holdout_backtest
 from market_strategy import backtest_market_aware
 from live_feed import BinanceTickerFeed
+from market_cache import load_candles, save_candles, cache_is_fresh
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def cached_market_data(symbols: tuple[str, ...], period: str):
-    """Reuse downloaded OHLC data for six hours while experimenting with settings."""
-    return download_market_data(symbols, period, batch_size=7)
+    """Load persistent SQLite candles first; download only symbols absent or stale."""
+    frames, errors, missing = {}, {}, []
+    for symbol in symbols:
+        cached = load_candles(symbol, period)
+        if not cached.empty and cache_is_fresh(symbol):
+            frames[symbol] = cached
+        else:
+            missing.append(symbol)
+    if missing:
+        downloaded, download_errors = download_market_data(tuple(missing), period, batch_size=20)
+        for symbol, frame in downloaded.items():
+            save_candles(symbol, frame)
+            frames[symbol] = frame
+        errors.update(download_errors)
+    return frames, errors
 
 st.set_page_config(page_title="Signal Lab | Multi-Market Research", page_icon="📊", layout="wide")
 st.markdown("""
@@ -58,7 +72,7 @@ st.caption("Public Binance spot ticker stream · updates independently of histor
 @st.fragment(run_every="3s")
 def render_live_crypto():
     feed = shared_binance_feed()
-    rows, connected, last_message = feed.snapshot()
+    rows, candles, connected, last_message = feed.snapshot()
     status_col, time_col = st.columns([1, 3])
     status_col.markdown("🟢 **STREAM CONNECTED**" if connected else "🟠 **CONNECTING / RECONNECTING**")
     if last_message:
@@ -74,6 +88,11 @@ def render_live_crypto():
         st.dataframe(live_df.drop(columns=["Updated"]), use_container_width=True, hide_index=True)
     else:
         st.info("Waiting for the first Binance market message. Historical research remains available if the live stream is temporarily unavailable.")
+    if candles:
+        st.caption("Live 1-minute candles · current candle updates until the minute closes")
+        candle_df = pd.DataFrame(candles)
+        candle_df["Closed"] = candle_df["Closed"].map({True: "Closed", False: "Forming"})
+        st.dataframe(candle_df.drop(columns=["Updated"]), use_container_width=True, hide_index=True)
 
 render_live_crypto()
 
@@ -100,7 +119,7 @@ symbols=list(dict.fromkeys(symbols))
 if quick_test and symbols:
     symbols=symbols[:1]
 col1,col2=st.columns([3,1])
-col1.caption(f"{len(symbols)} instruments selected · Yahoo Finance daily adjusted OHLC · cached for 6 hours")
+col1.caption(f"{len(symbols)} instruments selected · Binance crypto / Yahoo other markets · SQLite disk cache + 6-hour session cache")
 col2.caption("Quick test" if quick_test else "Full market scan")
 run=st.button("▶  RUN MARKET RESEARCH",type="primary",use_container_width=True,disabled=not symbols)
 trend_run=st.button("📈  TEST MARKET-AWARE STRATEGY",use_container_width=True,disabled=not symbols)
